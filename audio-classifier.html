@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>YAMNet → Max (jweb)</title>
+<style>
+  :root {
+    --bg: #0e0e10;
+    --fg: #e8e6e1;
+    --dim: #7a7873;
+    --accent: #d6ff3a;
+    --border: #2a2a2e;
+  }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    height: 100%;
+    overflow: hidden;
+  }
+  body { padding: 10px; box-sizing: border-box; }
+  h1 {
+    font-size: 10px; font-weight: 600;
+    letter-spacing: 0.16em; text-transform: uppercase;
+    margin: 0 0 10px; color: var(--dim);
+  }
+  .row {
+    display: flex; gap: 6px; align-items: center;
+    margin-bottom: 6px; flex-wrap: wrap;
+  }
+  button, select, input[type=number] {
+    background: transparent; color: var(--fg);
+    border: 1px solid var(--border);
+    padding: 4px 10px; font-family: inherit; font-size: 12px;
+    cursor: pointer;
+  }
+  select, input[type=number] { cursor: text; padding: 3px 5px; }
+  button:hover { border-color: var(--accent); }
+  button[disabled] { opacity: 0.3; cursor: not-allowed; }
+  button.active { background: var(--accent); color: #000; border-color: var(--accent); }
+  label { color: var(--dim); display: inline-flex; gap: 4px; align-items: center; }
+  input[type=number] { width: 60px; }
+  #status { color: var(--accent); padding: 4px 0; min-height: 1.2em; }
+  #results { border-top: 1px solid var(--border); margin-top: 6px; padding-top: 6px; }
+  .result {
+    display: grid;
+    grid-template-columns: 1fr 56px 80px;
+    gap: 8px;
+    padding: 2px 0;
+    align-items: center;
+  }
+  .result .bar {
+    height: 4px; background: var(--accent);
+    transform-origin: left; transform: scaleX(var(--s, 0));
+  }
+  #meter {
+    height: 3px; background: var(--border); margin: 6px 0;
+    position: relative; overflow: hidden;
+  }
+  #meter > div {
+    position: absolute; left: 0; top: 0; bottom: 0;
+    background: var(--accent); width: 0%; transition: width 60ms linear;
+  }
+  .info { color: var(--dim); font-size: 10px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<h1>yamnet → max</h1>
+
+<div class="row">
+  <button id="startBtn" disabled>start</button>
+  <button id="stopBtn" disabled>stop</button>
+  <select id="deviceSelect" title="audio input device"></select>
+</div>
+
+<div class="row">
+  <label>max<input id="maxResults" type="number" min="1" max="20" value="5" /></label>
+  <label>thr<input id="threshold" type="number" min="0" max="1" step="0.01" value="0.10" /></label>
+  <label>hop ms<input id="hopMs" type="number" min="100" max="975" step="10" value="480" /></label>
+</div>
+
+<div id="meter"><div></div></div>
+<div id="status">idle</div>
+<div id="results"></div>
+<div class="info">16 kHz mono · window ≈ 975 ms · model: yamnet (audioset, 521 classes)</div>
+
+<script type="module">
+  // ---------------------------------------------------------------------
+  // YAMNet audio classifier inside Max's jweb.
+  // Captures the system microphone, runs MediaPipe Tasks Audio (YAMNet),
+  // and sends results to Max via window.max.outlet().
+  // ---------------------------------------------------------------------
+
+  import { AudioClassifier, FilesetResolver } from
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-audio/+esm";
+
+  // --- Max bridge (no-ops outside jweb so this file works in a browser) -
+  const isInMax = typeof window.max !== "undefined";
+  const toMax = (...args) => { if (isInMax) window.max.outlet(...args); };
+
+  // --- Config -----------------------------------------------------------
+  const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/audio_classifier/yamnet/float32/1/yamnet.tflite";
+  const WASM_BASE = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-audio/wasm";
+  const SR = 16000;             // YAMNet input
+  const WINDOW_SAMPLES = 15600; // ~975 ms
+
+  let maxResults = 5;
+  let scoreThreshold = 0.10;
+  let hopMs = 480;
+  let selectedDeviceId = null;
+
+  // --- UI refs ----------------------------------------------------------
+  const startBtn = document.getElementById("startBtn");
+  const stopBtn = document.getElementById("stopBtn");
+  const deviceSelect = document.getElementById("deviceSelect");
+  const maxResultsInput = document.getElementById("maxResults");
+  const thresholdInput = document.getElementById("threshold");
+  const hopMsInput = document.getElementById("hopMs");
+  const statusEl = document.getElementById("status");
+  const resultsEl = document.getElementById("results");
+  const meterEl = document.querySelector("#meter > div");
+
+  const setStatus = (msg) => { statusEl.textContent = msg; toMax("status", msg); };
+
+  // --- Load model -------------------------------------------------------
+  let classifier = null;
+  setStatus("loading model…");
+  try {
+    const fileset = await FilesetResolver.forAudioTasks(WASM_BASE);
+    classifier = await AudioClassifier.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: MODEL_URL, delegate: "GPU" },
+      maxResults,
+      scoreThreshold
+    });
+    setStatus("model ready — choose device, press start");
+    startBtn.disabled = false;
+    toMax("ready", 1);
+  } catch (e) {
+    console.error(e);
+    setStatus("load error: " + (e?.message || e));
+    toMax("error", "load", String(e?.message || e));
+  }
+
+  // --- Device enumeration ----------------------------------------------
+  async function listDevices() {
+    try {
+      // permission grant needed to expose device labels
+      const tmp = await navigator.mediaDevices.getUserMedia({ audio: true });
+      tmp.getTracks().forEach(t => t.stop());
+      const devs = await navigator.mediaDevices.enumerateDevices();
+      const audios = devs.filter(d => d.kind === "audioinput");
+      deviceSelect.innerHTML = "";
+      audios.forEach((d, i) => {
+        const opt = document.createElement("option");
+        opt.value = d.deviceId;
+        opt.textContent = d.label || `mic ${i+1}`;
+        deviceSelect.appendChild(opt);
+        toMax("device", i, d.deviceId, opt.textContent);
+      });
+      if (audios[0]) selectedDeviceId = audios[0].deviceId;
+    } catch (e) {
+      console.warn("device enum failed", e);
+      toMax("error", "devices", String(e?.message || e));
+    }
+  }
+  await listDevices();
+  deviceSelect.addEventListener("change", () => { selectedDeviceId = deviceSelect.value; });
+
+  // --- Audio capture / classify loop -----------------------------------
+  let audioCtx = null;
+  let micStream = null;
+  let processor = null;
+  let srcNode = null;
+  let muteGain = null;
+  let running = false;
+
+  // ring buffer of latest WINDOW_SAMPLES at 16 kHz
+  const ring = new Float32Array(WINDOW_SAMPLES);
+  let ringWrite = 0;
+  let samplesSinceClassify = 0;
+  let samplesPerHop = Math.round(SR * hopMs / 1000);
+
+  function appendSamples(input) {
+    for (let i = 0; i < input.length; i++) {
+      ring[ringWrite] = input[i];
+      ringWrite = (ringWrite + 1) % WINDOW_SAMPLES;
+    }
+  }
+
+  function snapshotWindow() {
+    const out = new Float32Array(WINDOW_SAMPLES);
+    out.set(ring.subarray(ringWrite));
+    out.set(ring.subarray(0, ringWrite), WINDOW_SAMPLES - ringWrite);
+    return out;
+  }
+
+  async function start() {
+    if (running || !classifier) return;
+    try {
+      const constraints = {
+        audio: {
+          deviceId: selectedDeviceId ? { exact: selectedDeviceId } : undefined,
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: 1
+        }
+      };
+      micStream = await navigator.mediaDevices.getUserMedia(constraints);
+      // Request 16 kHz AudioContext — browser will resample for us
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: SR });
+      srcNode = audioCtx.createMediaStreamSource(micStream);
+      processor = audioCtx.createScriptProcessor(4096, 1, 1);
+      // gain 0 sink — required to keep the processor callback alive without leaking mic to speakers (feedback)
+      muteGain = audioCtx.createGain();
+      muteGain.gain.value = 0;
+
+      processor.onaudioprocess = (ev) => {
+        const input = ev.inputBuffer.getChannelData(0);
+        appendSamples(input);
+        samplesSinceClassify += input.length;
+
+        // simple level meter
+        let peak = 0;
+        for (let i = 0; i < input.length; i++) {
+          const a = Math.abs(input[i]);
+          if (a > peak) peak = a;
+        }
+        meterEl.style.width = Math.min(100, peak * 200) + "%";
+
+        if (samplesSinceClassify >= samplesPerHop) {
+          samplesSinceClassify = 0;
+          classifyNow();
+        }
+      };
+
+      srcNode.connect(processor);
+      processor.connect(muteGain);
+      muteGain.connect(audioCtx.destination);
+
+      running = true;
+      startBtn.disabled = true;
+      startBtn.classList.add("active");
+      stopBtn.disabled = false;
+      setStatus("listening @ " + audioCtx.sampleRate + " Hz");
+      toMax("running", 1);
+    } catch (e) {
+      console.error(e);
+      setStatus("mic error: " + (e?.message || e));
+      toMax("error", "mic", String(e?.message || e));
+    }
+  }
+
+  function stop() {
+    if (!running) return;
+    running = false;
+    try { processor && (processor.onaudioprocess = null); } catch {}
+    try { processor?.disconnect(); } catch {}
+    try { srcNode?.disconnect(); } catch {}
+    try { muteGain?.disconnect(); } catch {}
+    try { micStream?.getTracks().forEach(t => t.stop()); } catch {}
+    try { audioCtx?.close(); } catch {}
+    processor = null; srcNode = null; muteGain = null;
+    micStream = null; audioCtx = null;
+    startBtn.disabled = false;
+    startBtn.classList.remove("active");
+    stopBtn.disabled = true;
+    meterEl.style.width = "0%";
+    setStatus("stopped");
+    toMax("running", 0);
+  }
+
+  function renderResults(items) {
+    resultsEl.innerHTML = "";
+    items.forEach((c, i) => {
+      const row = document.createElement("div");
+      row.className = "result";
+      row.innerHTML = `
+        <div>${i+1}. ${c.categoryName}</div>
+        <div>${c.score.toFixed(3)}</div>
+        <div class="bar" style="--s:${c.score}"></div>`;
+      resultsEl.appendChild(row);
+    });
+  }
+
+  function classifyNow() {
+    if (!classifier || !running) return;
+    const buf = snapshotWindow();
+    const t0 = performance.now();
+    let results;
+    try {
+      results = classifier.classify(buf, SR);
+    } catch (e) {
+      console.error(e);
+      toMax("error", "classify", String(e?.message || e));
+      return;
+    }
+    const dt = performance.now() - t0;
+    if (!results || results.length === 0) return;
+    const cats = results[0].classifications[0].categories
+      .filter(c => c.score >= scoreThreshold)
+      .slice(0, maxResults);
+
+    renderResults(cats);
+
+    // --- Outlet messages to Max -----------------------------------------
+    //   top <label> <score>
+    //   class <rank> <label> <score>     (one per result, rank starts at 1)
+    //   inference_ms <ms>
+    //   done                              (end-of-frame marker; useful for bangs)
+    toMax("inference_ms", Math.round(dt));
+    if (cats.length) toMax("top", cats[0].categoryName, +cats[0].score.toFixed(4));
+    cats.forEach((c, i) => {
+      toMax("class", i + 1, c.categoryName, +c.score.toFixed(4));
+    });
+    toMax("done");
+  }
+
+  // --- UI inputs --------------------------------------------------------
+  startBtn.addEventListener("click", start);
+  stopBtn.addEventListener("click", stop);
+
+  maxResultsInput.addEventListener("change", (e) => {
+    maxResults = Math.max(1, parseInt(e.target.value, 10) || 5);
+    classifier?.setOptions({ maxResults });
+    toMax("set", "maxResults", maxResults);
+  });
+  thresholdInput.addEventListener("change", (e) => {
+    scoreThreshold = Math.max(0, Math.min(1, parseFloat(e.target.value) || 0));
+    classifier?.setOptions({ scoreThreshold });
+    toMax("set", "threshold", scoreThreshold);
+  });
+  hopMsInput.addEventListener("change", (e) => {
+    hopMs = Math.max(100, Math.min(975, parseInt(e.target.value, 10) || 480));
+    samplesPerHop = Math.round(SR * hopMs / 1000);
+    toMax("set", "hop", hopMs);
+  });
+
+  // --- Max → page (messages sent to the jweb object from the patcher) --
+  // Usage in Max:   send the message  'start' / 'stop' / 'threshold 0.2' …
+  if (isInMax) {
+    window.max.bindInlet("start",        ()  => start());
+    window.max.bindInlet("stop",         ()  => stop());
+    window.max.bindInlet("maxResults",   (n) => { maxResultsInput.value = n; maxResultsInput.dispatchEvent(new Event("change")); });
+    window.max.bindInlet("threshold",    (t) => { thresholdInput.value = t;  thresholdInput.dispatchEvent(new Event("change")); });
+    window.max.bindInlet("hop",          (ms)=> { hopMsInput.value = ms;     hopMsInput.dispatchEvent(new Event("change")); });
+    window.max.bindInlet("device",       (id)=> { selectedDeviceId = String(id); deviceSelect.value = selectedDeviceId; });
+    window.max.bindInlet("listDevices",  ()  => listDevices());
+  }
+</script>
+</body>
+</html>
